@@ -1,0 +1,182 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// ---------- Money management settings (single row, id = 1) ----------
+model RiskSettings {
+  id                   Int     @id @default(1)
+  startingBalance      Float   @default(1000)
+  currency             String  @default("USDT")
+  riskPerTradePct      Float   @default(1) // % of balance risked per trade
+  maxDailyLossPct      Float   @default(3) // stop trading after this daily loss
+  maxWeeklyLossPct     Float   @default(6)
+  maxOpenRiskPct       Float   @default(3) // total risk of all open trades
+  maxOpenTrades        Int     @default(3)
+  maxLeverage          Float   @default(10)
+  defaultTakerFeePct   Float   @default(0.055) // per side, %
+  defaultMakerFeePct   Float   @default(0.02)
+  maintenanceMarginPct Float   @default(0.5) // for liquidation estimate
+  minRR                Float   @default(1.5) // minimum reward:risk allowed
+  maxConsecLosses      Int     @default(3) // pause after N losses in a row
+}
+
+// ---------- Balance changes (deposit / withdrawal) ----------
+model CashFlow {
+  id        Int      @id @default(autoincrement())
+  type      String // "DEPOSIT" | "WITHDRAWAL"
+  amount    Float
+  note      String?
+  createdAt DateTime @default(now())
+}
+
+// ---------- Strategy / Setup ----------
+model Strategy {
+  id          Int     @id @default(autoincrement())
+  name        String  @unique
+  description String?
+  rules       String? // entry rules used for the pre-trade checklist
+  trades      Trade[]
+}
+
+// ---------- Tags ----------
+model Tag {
+  id     Int        @id @default(autoincrement())
+  name   String     @unique
+  trades TradeTag[]
+}
+
+model TradeTag {
+  tradeId Int
+  tagId   Int
+  trade   Trade @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  tag     Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([tradeId, tagId])
+}
+
+// ---------- Trade ----------
+model Trade {
+  id            Int       @id @default(autoincrement())
+
+  // --- Identification ---
+  exchange      String    @default("Bybit")
+  symbol        String // BTCUSDT
+  marketType    String    @default("FUTURES") // SPOT | FUTURES
+  direction     String // LONG | SHORT
+  status        String    @default("OPEN") // PLANNED | OPEN | CLOSED | CANCELLED
+  strategyId    Int?
+  strategy      Strategy? @relation(fields: [strategyId], references: [id])
+  timeframe     String? // 5m, 15m, 1h, 4h, 1D
+  marketTrend   String? // UPTREND | DOWNTREND | RANGE | VOLATILE
+
+  // --- Plan (before entry) ---
+  plannedEntry  Float?
+  stopLoss      Float
+  takeProfit1   Float?
+  takeProfit2   Float?
+  takeProfit3   Float?
+  plannedRR     Float? // auto-calculated
+  riskAmount    Float // $ risked at stop (= 1R)
+  riskPct       Float? // % of balance at open time
+  balanceAtOpen Float? // snapshot of balance when opened
+  thesis        String? // WHY this trade
+  invalidation  String? // what proves the idea wrong
+
+  // --- Execution ---
+  openedAt      DateTime  @default(now())
+  entryPrice    Float
+  quantity      Float // size in coin (e.g. 0.05 BTC)
+  positionValue Float // notional = qty * entry
+  leverage      Float     @default(1)
+  margin        Float? // positionValue / leverage
+  marginMode    String? // ISOLATED | CROSS
+  orderType     String? // MARKET | LIMIT
+  liqPrice      Float?
+
+  // --- Exit ---
+  closedAt      DateTime?
+  avgExitPrice  Float?
+  exitReason    String? // TP | SL | MANUAL | BREAKEVEN | TRAILING | TIMEOUT
+  fees          Float     @default(0)
+  fundingFees   Float     @default(0) // funding paid(-) / received(+)
+  grossPnl      Float?
+  netPnl        Float? // gross - fees + funding
+  rMultiple     Float? // netPnl / riskAmount
+  pnlPct        Float? // netPnl / balanceAtOpen
+  maxFavorable  Float? // MFE price reached (optional)
+  maxAdverse    Float? // MAE price reached (optional)
+
+  // --- Review (after close) ---
+  followedPlan     Boolean?
+  setupQuality     Int? // 1-5 rating
+  executionRating  Int? // 1-5 how well you executed
+  checklistPassed  Boolean?
+  mistakes         String? // comma list: "FOMO,MOVED_SL,..."
+  lessons          String?
+  notes            String?
+  screenshotBefore String?
+  screenshotAfter  String?
+
+  // --- Emotion snapshots (quick fields; detailed timeline in CheckIn) ---
+  emotionBefore    Int? // 1-10 confidence before entry
+  emotionBeforeTag String? // CALM, FOMO, FEAR, GREEDY, ...
+  emotionAfterTag  String?
+
+  checkIns  CheckIn[]
+  tags      TradeTag[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  @@index([symbol])
+  @@index([status])
+  @@index([openedAt])
+}
+
+// ---------- Emotion / situation check-in (timeline while position is open) ----------
+model CheckIn {
+  id            Int      @id @default(autoincrement())
+  tradeId       Int
+  trade         Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  createdAt     DateTime @default(now())
+
+  phase         String // BEFORE | DURING | AFTER
+  emotion       String // CALM, CONFIDENT, ANXIOUS, FOMO, ...
+  intensity     Int // 1-10
+  priceAtTime   Float?
+  unrealizedPnl Float?
+  situation     String? // PRICE_NEAR_SL, IN_PROFIT, BIG_NEWS, ... (comma list)
+  urge          String? // MOVE_SL, CLOSE_EARLY, ADD_SIZE, HOLD, NONE
+  actionTaken   String?
+  note          String?
+  physical      String? // "tired", "stressed", "slept badly"
+}
+
+// ---------- Daily log (mood + discipline) ----------
+model DailyLog {
+  id            Int      @id @default(autoincrement())
+  date          DateTime @unique
+  sleepHours    Float?
+  mood          Int? // 1-10 before trading
+  stress        Int? // 1-10
+  focus         Int? // 1-10
+  planForDay    String?
+  reviewOfDay   String?
+  followedRules Boolean?
+}
+
+// ---------- Periodic review ----------
+model Review {
+  id          Int      @id @default(autoincrement())
+  type        String // WEEKLY | MONTHLY
+  periodStart DateTime
+  periodEnd   DateTime
+  wentWell    String?
+  wentBadly   String?
+  patterns    String? // repeated mistakes
+  actionPlan  String?
+  createdAt   DateTime @default(now())
+}
